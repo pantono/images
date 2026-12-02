@@ -44,11 +44,18 @@ class Images
         });
     }
 
-    public function uploadNewImageFromString(string $imageData, string $filename): Image
+    public function uploadNewImageFromString(string $imageData, string $filename, bool $reencode = true): Image
     {
-        $path = sys_get_temp_dir() . DIRECTORY_SEPARATOR . $filename;
-        file_put_contents($path, $imageData);
-        return $this->uploadImageFromPath($path);
+        if ($reencode) {
+            $imageData = $this->reencodeImage($imageData);
+        }
+        $path = $this->createTemporaryFile();
+        try {
+            $this->writeTemporaryFile($path, $imageData);
+            return $this->uploadImageFromPath($path, $filename);
+        } finally {
+            unlink($path);
+        }
     }
 
     public function uploadImageFromPath(string $imagePath, ?string $filename = null): Image
@@ -63,52 +70,94 @@ class Images
         if ($fileData === false) {
             throw new UnableToLoadImageData('Unable to load image data');
         }
-        $file = $this->fileStorage->uploadFile($filename, $fileData, true, Visibility::PUBLIC);
+        $mime = $this->detectMimeType($imagePath);
+        $extensions = ['image/jpeg' => 'jpg', 'image/png' => 'png', 'image/gif' => 'gif', 'image/webp' => 'webp', 'image/avif' => 'avif', 'image/heic' => 'heic', 'image/heif' => 'heif'];
+        if ($mime === null || !isset($extensions[$mime])) {
+            throw new UnableToLoadImageData('Unsupported image type');
+        }
+        $size = $this->getImageSizeFromFile($imagePath);
+        $safeFilename = bin2hex(random_bytes(16)) . '.' . $extensions[$mime];
+        $file = $this->fileStorage->uploadFile($safeFilename, $fileData, true, Visibility::PUBLIC);
+        $originalFilename = basename(str_replace('\\', '/', $filename));
+        $originalFilename = preg_replace('/[\x00-\x1f\x7f]/', '', $originalFilename) ?? '';
+        $file->setOriginalFilename(mb_strcut(trim($originalFilename), 0, 255, 'UTF-8'));
+        $this->fileStorage->saveFile($file);
         $image = new Image();
         $image->setFile($file);
         $image->setDateCreated(new \DateTimeImmutable());
         $image->setDeleted(false);
-        $mime = $this->detectMimeType($imagePath);
-        $size = $this->getImageSizeFromFile($imagePath);
         $image->setWidth($size['width']);
         $image->setHeight($size['height']);
-        if ($mime) {
-            $image->setMimeType($mime);
-        }
+        $image->setMimeType($mime);
         $this->saveImage($image);
         return $image;
     }
 
     public function createImageFromStoredFile(StoredFile $file): Image
     {
-        $path = sys_get_temp_dir() . DIRECTORY_SEPARATOR . str_replace('\\', '__', $file->getFilename());
-        if (!is_dir(dirname($path))) {
-            mkdir(dirname($path), 0777, true);
-        }
-        if (!is_dir(dirname($path))) {
-            throw new \RuntimeException('Unable to create directory for image');
-        }
         $this->fileStorage->hydrateFileData($file);
         if (empty($file->getFileData())) {
             throw new \RuntimeException('File is not an image');
         }
-        file_put_contents($path, $file->getFileData());
-        $image = new Image();
-        $image->setFile($file);
-        $image->setDateCreated(new \DateTimeImmutable());
-        $image->setDeleted(false);
-        $mime = $this->detectMimeType($path);
-        $size = $this->getImageSizeFromFile($path);
-        $image->setWidth($size['width']);
-        $image->setHeight($size['height']);
-        if ($mime) {
-            $image->setMimeType($mime);
-        }
-        $this->saveImage($image);
-        if (file_exists($path)) {
+        $path = $this->createTemporaryFile();
+        try {
+            $this->writeTemporaryFile($path, $file->getFileData());
+            $image = new Image();
+            $image->setFile($file);
+            $image->setDateCreated(new \DateTimeImmutable());
+            $image->setDeleted(false);
+            $mime = $this->detectMimeType($path);
+            $size = $this->getImageSizeFromFile($path);
+            $image->setWidth($size['width']);
+            $image->setHeight($size['height']);
+            if ($mime) {
+                $image->setMimeType($mime);
+            }
+            $this->saveImage($image);
+            return $image;
+        } finally {
             unlink($path);
         }
-        return $image;
+    }
+
+    private function createTemporaryFile(): string
+    {
+        $path = tempnam(sys_get_temp_dir(), 'img');
+        if ($path === false) {
+            throw new \RuntimeException('Unable to create temporary image');
+        }
+        return $path;
+    }
+
+    private function writeTemporaryFile(string $path, string $data): void
+    {
+        if (file_put_contents($path, $data) !== strlen($data)) {
+            throw new \RuntimeException('Unable to write temporary image');
+        }
+    }
+
+    private function reencodeImage(string $data): string
+    {
+        $mime = (new \finfo(FILEINFO_MIME_TYPE))->buffer($data);
+        $formats = ['image/jpeg' => 'jpeg', 'image/png' => 'png', 'image/gif' => 'gif', 'image/webp' => 'webp', 'image/avif' => 'jpeg', 'image/heic' => 'jpeg', 'image/heif' => 'jpeg'];
+        if (!isset($formats[$mime])) {
+            throw new UnableToLoadImageData('Unsupported image type');
+        }
+        $probe = new Imagick();
+        $probe->pingImageBlob($data);
+        foreach ($probe as $frame) {
+            if ($frame->getImageWidth() > 10000 || $frame->getImageHeight() > 10000 || $frame->getImageWidth() * $frame->getImageHeight() > 40000000) {
+                throw new UnableToLoadImageData('Image dimensions exceed the allowed limit');
+            }
+        }
+        $image = new Imagick();
+        $image->readImageBlob($data);
+        foreach ($image as $frame) {
+            $frame->autoOrient();
+            $frame->stripImage();
+            $frame->setImageFormat($formats[$mime]);
+        }
+        return $image->getImagesBlob();
     }
 
     public function saveImage(Image $image): void
@@ -162,34 +211,46 @@ class Images
         if (!$image->getFile()) {
             throw new \RuntimeException('Image file is not set');
         }
-        $path = sys_get_temp_dir() . DIRECTORY_SEPARATOR . $image->getFile()->getFilename();
         if (!$image->getFile()->getFileData()) {
             $this->fileStorage->hydrateFileData($image->getFile());
         }
-        if (!is_dir(dirname($path))) {
-            mkdir(dirname($path), 0777, true);
-        }
-        file_put_contents($path, $image->getFile()->getFileData());
-        $newPath = $this->performResize($path, $imageSizeType->getWidth(), $imageSizeType->getHeight(), $imageSizeType->isBestFit(), $imageSizeType->getOutputType(), $imageSizeType->getCompressionFactor());
-        $contents = file_get_contents($newPath);
-        if ($contents === false) {
+        $fileData = $image->getFile()->getFileData();
+        if ($fileData === null || $fileData === '') {
             throw new UnableToLoadImageData('Unable to load image data for resize');
         }
-        $size = $this->getImageSizeFromFile($newPath);
-        $width = $size['width'];
-        $height = $size['height'];
-        $imageSize->setWidth($width);
-        $imageSize->setHeight($height);
-        if (str_starts_with($newPath, sys_get_temp_dir() . DIRECTORY_SEPARATOR)) {
-            $newPath = substr($newPath, strlen(sys_get_temp_dir() . DIRECTORY_SEPARATOR));
+        $path = $this->createTemporaryFile();
+        $newPath = null;
+        try {
+            $this->writeTemporaryFile($path, $fileData);
+            $format = $imageSizeType->getOutputType();
+            if ($format === null) {
+                $info = getimagesize($path);
+                $format = match ($info['mime'] ?? '') {
+                    'image/jpeg' => 'jpeg', 'image/png' => 'png', 'image/gif' => 'gif',
+                    'image/webp' => 'webp', 'image/avif' => 'avif',
+                    default => throw new UnableToLoadImageData('Unsupported image type for resize')
+                };
+            }
+            $newPath = $this->performResize($path, $imageSizeType->getWidth(), $imageSizeType->getHeight(), $imageSizeType->isBestFit(), $format, $imageSizeType->getCompressionFactor());
+            $contents = file_get_contents($newPath);
+            if ($contents === false) {
+                throw new UnableToLoadImageData('Unable to load image data for resize');
+            }
+            $size = $this->getImageSizeFromFile($newPath);
+            $width = $size['width'];
+            $height = $size['height'];
+            $imageSize->setWidth($width);
+            $imageSize->setHeight($height);
+            $file = $this->fileStorage->uploadFile(bin2hex(random_bytes(16)) . '.' . $format, $contents);
+            $imageSize->setFile($file);
+            $this->saveImageSize($imageSize);
+            return $imageSize;
+        } finally {
+            unlink($path);
+            if ($newPath !== null && file_exists($newPath)) {
+                unlink($newPath);
+            }
         }
-        $file = $this->fileStorage->uploadFile($newPath, $contents);
-        if (file_exists($newPath)) {
-            unlink($newPath);
-        }
-        $imageSize->setFile($file);
-        $this->saveImageSize($imageSize);
-        return $imageSize;
     }
 
     public function performResize(string $sourcePath, int $newWidth, int $newHeight, bool $bestFit = false, ?string $outputType = null, ?int $compressionFactor = null): string
