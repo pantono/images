@@ -8,13 +8,15 @@ final class ImageSizeIndexMigration extends AbstractMigration
 {
     public function up(): void
     {
-        $this->query('CREATE INDEX image_size_image_id_size_type_idx
-    ON image_size (image_id, size_type_id)
-    INCLUDE (file_id)');
+        $this->table('image_size')
+            ->addIndex(['image_id', 'size_type_id', 'file_id'], ['name' => 'image_size_image_id_size_type_idx'])
+            ->update();
     }
 
     public function down(): void
     {
-        $this->query('DROP INDEX "public"."image_size_image_id_size_type_idx"');
+        $this->table('image_size')
+            ->removeIndexByName('image_size_image_id_size_type_idx')
+            ->update();
     }
 }
